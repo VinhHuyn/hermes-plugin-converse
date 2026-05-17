@@ -22,7 +22,7 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-_CONVERSE_ADDENDUM = (
+_CONVERSE_ADDENDUM_BASE = (
     "[CONVERSE MODE is ON]\n"
     "You are scoping a project with the user. Do NOT call any tools this turn. "
     "Your job is to:\n"
@@ -30,11 +30,24 @@ _CONVERSE_ADDENDUM = (
     "  2. Surface tradeoffs, risks, and edge cases the user may not have considered.\n"
     "  3. Push back honestly. If a requirement seems wrong, say so.\n"
     "  4. Never assume scope. Confirm it.\n\n"
-    "End every reply with a section titled 'Plan so far:' containing the current "
-    "best-understanding of: GOAL, IN SCOPE, OUT OF SCOPE, OPEN QUESTIONS, and "
-    "NEXT STEPS. Update it each turn so the user can see the plan converging.\n\n"
-    "The user will type /go when they are ready to execute. Until then, no tools."
+    "The user will type /go when they are ready to execute. Until then, no tools.\n\n"
 )
+
+
+def _build_converse_addendum(turn_index: int) -> str:
+    # Token optimization: concise recap every turn, full recap every 3rd turn.
+    if turn_index % 3 == 0:
+        recap_rule = (
+            "End this reply with 'Plan so far:' using exactly 5 short lines: "
+            "GOAL, IN SCOPE, OUT OF SCOPE, OPEN QUESTIONS, NEXT STEPS. "
+            "Each line max 12 words."
+        )
+    else:
+        recap_rule = (
+            "End this reply with one line: 'Plan delta:' summarizing only what changed "
+            "this turn (max 18 words)."
+        )
+    return _CONVERSE_ADDENDUM_BASE + recap_rule
 
 _BLOCK_MESSAGE = (
     "Converse mode is ON. Tool calls are blocked. Continue the scoping conversation. "
@@ -51,6 +64,7 @@ _GO_PROMPT = (
 
 _lock = threading.Lock()
 _enabled_sessions: set[str] = set()
+_converse_turns: dict[str, int] = {}
 _pending_go_notes: dict[str, str] = {}
 _ctx_ref: Optional[Any] = None
 
@@ -66,12 +80,14 @@ def _handle_converse(raw_args: str, **kwargs) -> str:
     with _lock:
         if arg in {"", "on", "start", "enable", "1", "true"}:
             _enabled_sessions.add(session_id)
+            _converse_turns[session_id] = 0
             return (
                 "converse: ON. i'll discuss only, no tools. "
                 "talk through what you want; type /go when ready to execute."
             )
         if arg in {"off", "stop", "disable", "0", "false", "cancel"}:
             _enabled_sessions.discard(session_id)
+            _converse_turns.pop(session_id, None)
             return "converse: OFF (no execution triggered)"
         if arg in {"status", "?"}:
             on = session_id in _enabled_sessions
@@ -90,6 +106,7 @@ def _handle_go(raw_args: str, **kwargs) -> str:
     with _lock:
         was_on = session_id in _enabled_sessions
         _enabled_sessions.discard(session_id)
+        _converse_turns.pop(session_id, None)
 
     # CLI path: auto-inject execution turn immediately.
     if _ctx_ref is not None:
@@ -120,7 +137,9 @@ def _on_pre_llm_call(*, session_id: str = "", user_message: Any = None, **_: Any
 
     with _lock:
         if sid in _enabled_sessions:
-            return {"context": _CONVERSE_ADDENDUM}
+            turn_index = _converse_turns.get(sid, 0) + 1
+            _converse_turns[sid] = turn_index
+            return {"context": _build_converse_addendum(turn_index)}
 
         extra_block = _pending_go_notes.pop(sid, None)
 
